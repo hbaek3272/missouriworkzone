@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>MoDOT Work Zones + GPS (5 km proximity + Interactive Table + Auto-Highlight)</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script src="https://unpkg.com/@turf/turf@6/turf.min.js"></script>
+  <style>
+    :root { --panel-bg: rgba(255,255,255,0.94); }
+    html, body { height: 100%; margin: 0; }
+    #map { height: 100%; }
+    #controls {
+      position: absolute; bottom: 10px; left: 10px; z-index: 1000;
+      background: var(--panel-bg); padding: 10px; border-radius: 10px;
+      display: flex; gap: 8px; align-items: center; box-shadow: 0 2px 8px rgba(0,0,0,0.15);
+    }
+    #slider { width: 320px; }
+    #timeLabel {
+      position: absolute; bottom: 10px; right: 10px; z-index: 1000;
+      background: var(--panel-bg); padding: 6px 10px; border-radius: 8px;
+      font-family: ui-monospace, monospace;
+      box-shadow: 0 2px 8px rgba(0,0,0,0.15);
+    }
+    #workzoneTable {
+      position: absolute; top: 10px; right: 10px; z-index: 1000;
+      background: var(--panel-bg); padding: 10px; border-radius: 10px;
+      max-height: 90%; overflow-y: auto; width: 340px;
+      font-size: 14px; box-shadow: 0 2px 8px rgba(0,0,0,0.15);
+    }
+    #workzoneTable table { border-collapse: collapse; width: 100%; }
+    #workzoneTable th, #workzoneTable td { padding: 6px; border-bottom: 1px solid #ccc; }
+    #workzoneTable th { background: #eee; position: sticky; top: 0; }
+    #workzoneTable td.active { text-align: center; font-weight: bold; }
+    #workzoneTable td.active.on { color: #0a7a0a; }
+    #workzoneTable td.active.off { color: #b00020; }
+    #workzoneTable td.name { cursor: pointer; }
+    #workzoneTable td .county { display:block; font-size: 12px; opacity:0.8; }
+  </style>
+</head>
+<body>
+  <div id="map"></div>
+
+  <div id="workzoneTable">
+    <table>
+      <thead><tr><th>TRAVELWAY_NAME, COUNTY_NAME</th><th>Active</th></tr></thead>
+      <tbody id="wzTableBody"></tbody>
+    </table>
+  </div>
+
+  <div id="controls">
+    <button id="playBtn">▶️ Play</button>
+    <button id="fastBtn">⏩ 3×</button>
+    <button id="stopBtn">⏹️ Stop</button>
+    <label style="margin-left:6px;">Time window (mins):
+      <select id="windowSelect">
+        <option value="1">1</option>
+        <option value="10">10</option>
+        <option value="30">30</option>
+        <option value="60" selected>60</option>
+      </select>
+    </label>
+    <input type="range" id="slider" min="0" max="0" value="0" />
+  </div>
+
+  <div id="timeLabel">Loading…</div>
+
+  <script>
+    const map = L.map('map').setView([38.573936, -92.603760], 7);
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19 }).addTo(map);
+
+    const DIST_KM = 5; // mapping + table radius
+    let gpsData = [];
+    let workzoneFC = null;
+    let workzoneBuffer = null;
+    let currentLayer = null;
+    let interval = null;
+    let speed = 1;
+    let wzLayers = []; // [{layer, props, center:[lon,lat]}]
+
+    const slider = document.getElementById('slider');
+    const timeLabel = document.getElementById('timeLabel');
+    const playBtn = document.getElementById('playBtn');
+    const stopBtn = document.getElementById('stopBtn');
+    const fastBtn = document.getElementById('fastBtn');
+    const windowSelect = document.getElementById('windowSelect');
+    const wzTableBody = document.getElementById('wzTableBody');
+
+    // Load work zones
+    fetch('modot_workzone_closures.geojson').then(r=>r.json()).then(data=>{
+      workzoneFC = data;
+      wzLayers = [];
+      L.geoJSON(workzoneFC, {
+        style: { color: 'purple', weight: 4, opacity: 0.7 },
+        onEachFeature: (feature, layer) => {
+          const p = feature.properties || {};
+          // Detailed popup
+          layer.bindPopup(`
+            <strong>${p.TRAVELWAY_NAME || 'Unknown Road'}</strong><br>
+            <b>County:</b> ${p.COUNTY_NAME || ''}<br>
+            <b>Start:</b> ${p.START_DATE || ''}<br>
+            <b>End:</b> ${p.END_DATE || ''}<br>
+            <b>Work Type:</b> ${p.WORK_TYPE || ''}<br>
+            <b>Status:</b> ${p.STATUS || ''}
+          `);
+          // Precompute center for proximity
+          let center;
+          try { center = turf.center(feature).geometry.coordinates; }
+          catch { center = turf.centerOfMass(feature).geometry.coordinates; }
+          wzLayers.push({ layer, props: p, center });
+        }
+      }).addTo(map);
+      try { workzoneBuffer = turf.buffer(workzoneFC, DIST_KM, { units:'kilometers' }); } catch(e){ workzoneBuffer=null; }
+      maybeInit();
+    });
+
+    // Load GPS
+    fetch('gps_points.geojson').then(r=>r.json()).then(data=>{
+      gpsData = (data.features||[]).map(f=>({
+        lat:f.geometry.coordinates[1],
+        lon:f.geometry.coordinates[0],
+        time:new Date(f.properties.time),
+        device:f.properties.device||'LandAirSea'
+      })).filter(d=>!isNaN(d.time)).sort((a,b)=>a.time-b.time);
+      if(gpsData.length>0) slider.max=gpsData.length-1;
+      maybeInit();
+    });
+
+    function maybeInit(){ if(workzoneFC && gpsData.length) updateMap(0); }
+
+    function withinWorkzoneBuffer(lat,lon){
+      if(!workzoneBuffer) return false;
+      const pt = turf.point([lon,lat]);
+      const feats = workzoneBuffer.type==='FeatureCollection'?workzoneBuffer.features:[workzoneBuffer];
+      return feats.some(feat=>{ try{return turf.booleanPointInPolygon(pt,feat);}catch{return false;} });
+    }
+
+    function updateMap(index){
+      if(!gpsData.length) return;
+      index=Math.max(0,Math.min(index,gpsData.length-1));
+      const now=gpsData[index].time;
+      const windowMins=parseInt(windowSelect.value,10)||60;
+      timeLabel.textContent=now.toISOString().slice(0,19).replace('T',' ');
+      const cutoff=new Date(now); cutoff.setMinutes(cutoff.getMinutes()-windowMins);
+
+      const visiblePoints=gpsData.filter(p=>p.time>=cutoff&&p.time<=now)
+                                 .filter(p=>withinWorkzoneBuffer(p.lat,p.lon));
+
+      if(currentLayer) map.removeLayer(currentLayer);
+      currentLayer=L.layerGroup(visiblePoints.map(p=>
+        L.circleMarker([p.lat,p.lon],{radius:4,color:'#3388ff',fillOpacity:0.75})
+         .bindPopup(`<b>Device:</b> ${p.device}<br><b>Time:</b> ${p.time.toISOString().slice(0,19).replace('T',' ')}`)
+      ));
+      currentLayer.addTo(map);
+      slider.value=index;
+
+      // Update table + auto-highlight
+      updateWorkzoneTableAndHighlight(visiblePoints);
+    }
+
+    function updateWorkzoneTableAndHighlight(visiblePoints){
+      // Compute active status for each work zone by 5 km from its center
+      const rows = wzLayers.map((wz, idx)=>{
+        const isActive = visiblePoints.some(p=>{
+          try {
+            return turf.distance(wz.center, [p.lon,p.lat], {units:'kilometers'}) <= DIST_KM;
+          } catch { return false; }
+        });
+        // Style update (auto-highlight)
+        wz.layer.setStyle(isActive
+          ? { color:'orange', weight:6, opacity:0.9 }
+          : { color:'purple', weight:4, opacity:0.7 }
+        );
+        if (isActive) { try { wz.layer.bringToFront(); } catch(e){} }
+        return { idx, name:wz.props.TRAVELWAY_NAME||'Unknown', county:wz.props.COUNTY_NAME||'', active:isActive };
+      });
+
+      // Sort: active first then by road name
+      rows.sort((a,b)=> (b.active?1:0)-(a.active?1:0) || a.name.localeCompare(b.name));
+
+      // Render table
+      wzTableBody.innerHTML = rows.map(r=>{
+        const mark = r.active ? 'O' : 'X';
+        const cls = r.active ? 'on' : 'off';
+        return `<tr>
+          <td class="name" data-idx="${r.idx}">
+            <span class="road">${escapeHtml(r.name)}</span>
+            <span class="county">${escapeHtml(r.county)}</span>
+          </td>
+          <td class="active ${cls}">${mark}</td>
+        </tr>`;
+      }).join('');
+
+      // Click to focus/highlight (keeps orange but zooms and accentuates temporarily)
+      wzTableBody.querySelectorAll('td.name').forEach(td=>{
+        td.addEventListener('click', ()=>{
+          const i = +td.getAttribute('data-idx');
+          const target = wzLayers[i];
+          if (!target) return;
+          // brief emphasis
+          target.layer.setStyle({ color:'orange', weight:8, opacity:1.0 });
+          try {
+            const b = target.layer.getBounds();
+            if (b && b.isValid()) map.fitBounds(b.pad(0.3));
+          } catch {}
+          // ease back to the auto style after 2s
+          setTimeout(()=>{
+            const isActive = rows.find(r=>r.idx===i)?.active;
+            target.layer.setStyle(isActive
+              ? { color:'orange', weight:6, opacity:0.9 }
+              : { color:'purple', weight:4, opacity:0.7 });
+          }, 2000);
+        });
+      });
+    }
+
+    function escapeHtml(str){
+      return String(str ?? '').replace(/[&<>"']/g, s => ({
+        '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'
+      }[s]));
+    }
+
+    // Controls
+    slider.addEventListener('input',()=>updateMap(+slider.value));
+    windowSelect.addEventListener('change',()=>updateMap(+slider.value));
+    playBtn.onclick=()=>{
+      if(interval) clearInterval(interval);
+      interval=setInterval(()=>{
+        let next=+slider.value+speed;
+        if(next>+slider.max) next=0;
+        updateMap(next);
+      },500);
+    };
+    fastBtn.onclick=()=>{ speed=speed===1?3:1; fastBtn.textContent=speed===3?'⏪ 1×':'⏩ 3×'; };
+    stopBtn.onclick=()=>{ if(interval) clearInterval(interval); };
+  </script>
+</body>
+</html>
